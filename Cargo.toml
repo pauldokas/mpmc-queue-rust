@@ -1,0 +1,23 @@
+[package]
+name = "mpmc-queue"
+version = "0.1.0"
+edition = "2024"
+description = "Bounded, TTL-retained, in-memory multi-producer multi-consumer log queue with independent consumers and competing consumer groups"
+license = "MIT"
+
+[features]
+default = []
+# Enable runtime ADR-0003 lock-hierarchy and callback-isolation assertions in release builds.
+lock-check = []
+
+[dependencies]
+arc-swap = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+criterion = "0.5"
+proptest = "1"
+
+[[bench]]
+name = "hot_paths"
+harness = false
