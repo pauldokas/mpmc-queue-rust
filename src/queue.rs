@@ -458,6 +458,12 @@ where
     pub(crate) fn weak_core(&self) -> Weak<QueueCore<T>> {
         Arc::downgrade(&self.inner().core)
     }
+
+    /// Test-only helper returning this queue's unique per-process ID for scoping test barriers.
+    #[cfg(test)]
+    pub(crate) fn queue_id(&self) -> u64 {
+        self.inner().core.id
+    }
 }
 
 enum CommitResult {
@@ -887,7 +893,7 @@ where
             // Zero locks held across barrier & blocking wait (ADR 0003).
             assert_no_locks_held("Queue::await_capacity before wait");
 
-            match wait_capacity_generation(&wait_gen, &self.core.done, ctx) {
+            match wait_capacity_generation(&wait_gen, &self.core.done, ctx, self.core.id) {
                 CapacityWaitOutcome::Retry => continue,
                 CapacityWaitOutcome::Cancelled => {
                     return Err(ctx.err().unwrap_or(QueueError::Cancelled));
@@ -1168,13 +1174,14 @@ mod tests {
 
         let arrived = Arc::new(Barrier::new(2));
         let arrived_b = Arc::clone(&arrived);
-        let _guard = install_capacity_barrier("*", move || {
+        let guard = install_capacity_barrier(q_wait.queue_id(), move || {
             arrived_b.wait();
         });
 
         let q_prod = q_wait.clone();
         let prod = thread::spawn(move || q_prod.enqueue("blocked".into()));
         arrived.wait();
+        drop(guard);
         // Give producer a moment to park on Condvar, then disable expiration.
         thread::sleep(Duration::from_millis(15));
         q_wait.disable_expiration();

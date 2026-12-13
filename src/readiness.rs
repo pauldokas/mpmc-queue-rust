@@ -877,6 +877,7 @@ pub(crate) fn wait_capacity_generation(
     generation: &Arc<GenerationInner>,
     shutdown: &DoneHandle,
     ctx: &CancelContext,
+    queue_id: u64,
 ) -> CapacityWaitOutcome {
     assert_no_locks_held("wait_capacity_generation");
 
@@ -892,7 +893,7 @@ pub(crate) fn wait_capacity_generation(
         })
     });
 
-    run_capacity_barrier();
+    run_capacity_barrier(queue_id);
 
     generation.wait_while_with_context(ctx, || {
         generation.is_closed() || shutdown.is_done() || ctx.is_done()
@@ -1081,6 +1082,22 @@ pub(crate) mod barriers {
                 f();
             }
         }
+
+        fn run_id(&self, id: u64) {
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let key = id.to_string();
+            let cb = self
+                .map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned();
+            if let Some(f) = cb {
+                f();
+            }
+        }
     }
 
     static READY_BARRIER: ScopedRegistry = ScopedRegistry::new();
@@ -1132,18 +1149,17 @@ pub(crate) mod barriers {
 
     #[allow(dead_code)]
     pub(crate) fn install_lifecycle_barrier(
-        target_id: impl Into<String>,
+        queue_id: u64,
         f: impl Fn() + Send + Sync + 'static,
     ) -> BarrierGuard {
-        LIFECYCLE_BARRIER.install(target_id.into(), Arc::new(f))
+        LIFECYCLE_BARRIER.install(queue_id.to_string(), Arc::new(f))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn install_capacity_barrier(
-        target_id: impl Into<String>,
+        queue_id: u64,
         f: impl Fn() + Send + Sync + 'static,
     ) -> BarrierGuard {
-        CAPACITY_BARRIER.install(target_id.into(), Arc::new(f))
+        CAPACITY_BARRIER.install(queue_id.to_string(), Arc::new(f))
     }
 
     #[inline]
@@ -1162,13 +1178,13 @@ pub(crate) mod barriers {
     }
 
     #[inline]
-    pub(crate) fn run_lifecycle_barrier(target_id: &str) {
-        LIFECYCLE_BARRIER.run(target_id);
+    pub(crate) fn run_lifecycle_barrier(queue_id: u64) {
+        LIFECYCLE_BARRIER.run_id(queue_id);
     }
 
     #[inline]
-    pub(crate) fn run_capacity_barrier() {
-        CAPACITY_BARRIER.run("*");
+    pub(crate) fn run_capacity_barrier(queue_id: u64) {
+        CAPACITY_BARRIER.run_id(queue_id);
     }
 }
 
@@ -1193,11 +1209,11 @@ pub(crate) fn run_read_snapshot_barrier(_target_id: &str) {}
 
 #[cfg(not(test))]
 #[inline]
-pub(crate) fn run_lifecycle_barrier(_target_id: &str) {}
+pub(crate) fn run_lifecycle_barrier(_queue_id: u64) {}
 
 #[cfg(not(test))]
 #[inline]
-pub(crate) fn run_capacity_barrier() {}
+pub(crate) fn run_capacity_barrier(_queue_id: u64) {}
 
 #[cfg(test)]
 mod tests {
@@ -1288,8 +1304,56 @@ mod tests {
         done.signal();
         src.cancel();
 
-        let outcome = wait_capacity_generation(&generation, &done, &ctx);
+        let outcome = wait_capacity_generation(&generation, &done, &ctx, 0);
         assert_eq!(outcome, CapacityWaitOutcome::Cancelled);
+    }
+
+    #[test]
+    fn capacity_barrier_is_scoped_to_queue_id() {
+        use crate::consumer_manager::next_queue_id;
+        use crate::readiness::barriers::install_capacity_barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let scoped_id = next_queue_id();
+        let other_id = next_queue_id();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let guard = install_capacity_barrier(scoped_id, move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut cap = CapacityState::new();
+        let generation = cap.current_or_create();
+        let done = DoneHandle::new();
+        let (src, tok) = CancelToken::new();
+        let ctx = CancelContext::with_token(tok);
+        src.cancel();
+
+        // Unrelated queue IDs (including standalone `0`) must never trigger `scoped_id`'s barrier.
+        assert_eq!(
+            wait_capacity_generation(&generation, &done, &ctx, 0),
+            CapacityWaitOutcome::Cancelled
+        );
+        assert_eq!(
+            wait_capacity_generation(&generation, &done, &ctx, other_id),
+            CapacityWaitOutcome::Cancelled
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Matching queue ID triggers the barrier once while guard is live.
+        assert_eq!(
+            wait_capacity_generation(&generation, &done, &ctx, scoped_id),
+            CapacityWaitOutcome::Cancelled
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // After guard drop, the barrier is unregistered.
+        drop(guard);
+        assert_eq!(
+            wait_capacity_generation(&generation, &done, &ctx, scoped_id),
+            CapacityWaitOutcome::Cancelled
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

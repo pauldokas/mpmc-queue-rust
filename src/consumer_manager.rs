@@ -136,7 +136,7 @@ where
                 expiration_enabled,
                 capacity: CapacityState::new(),
             })),
-            consumer_manager: ConsumerManager::new(weak_core.clone()),
+            consumer_manager: ConsumerManager::new(weak_core.clone(), id),
             total_items,
             reclamation_epoch: CachePadded::new(AtomicU64::new(0)),
             shutdown_initiated: CachePadded::new(AtomicBool::new(false)),
@@ -359,6 +359,7 @@ impl<T> Default for RegistryState<T> {
 /// snapshots (`arc_swap`) for enqueue readiness publication and fast observers.
 pub(crate) struct ConsumerManager<T> {
     queue: Weak<QueueCore<T>>,
+    queue_id: u64,
     registry: CachePadded<L2RwLock<RegistryState<T>>>,
     /// Lock-free RCU list of all active consumers (independent + grouped).
     active_consumers: ArcSwap<Vec<Arc<ConsumerInner<T>>>>,
@@ -372,9 +373,10 @@ impl<T> ConsumerManager<T>
 where
     T: Clone + Send + Sync + 'static,
 {
-    pub(crate) fn new(queue: Weak<QueueCore<T>>) -> Self {
+    pub(crate) fn new(queue: Weak<QueueCore<T>>, queue_id: u64) -> Self {
         Self {
             queue,
+            queue_id,
             registry: CachePadded::new(L2RwLock::new(RegistryState::default())),
             active_consumers: ArcSwap::from_pointee(Vec::new()),
             readiness_targets: ArcSwapOption::empty(),
@@ -730,7 +732,7 @@ where
             list
         };
 
-        run_lifecycle_barrier("*");
+        run_lifecycle_barrier(self.queue_id);
 
         for target in targets {
             match target {
